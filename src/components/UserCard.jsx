@@ -18,7 +18,7 @@ export default function UserCard({ user, score }) {
         </div>
         {score && (
           <span className="text-xs text-white/40 bg-white/5 px-3 py-1 rounded-full border border-white/10">
-            Match score: {score}%
+            Match score: {score}
           </span>
         )}
       </div>
@@ -28,10 +28,10 @@ export default function UserCard({ user, score }) {
         {/* Header strip */}
         <div className="bg-gradient-to-r from-brand-600 to-brand-400 px-6 py-4 flex items-center gap-4">
           <div className="w-14 h-14 rounded-full bg-white/20 flex items-center justify-center text-2xl font-bold text-white">
-            {user.name.charAt(0).toUpperCase()}
+            {user.name ? user.name.charAt(0).toUpperCase() : '#'}
           </div>
           <div>
-            <div className="text-white font-bold text-lg">{user.name}</div>
+            <div className="text-white font-bold text-lg">{user.name || 'Unknown'}</div>
             <div className="text-white/70 text-sm">{user.email}</div>
           </div>
         </div>

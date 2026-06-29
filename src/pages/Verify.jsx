@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useState, useEffect } from 'react'
 import { motion, AnimatePresence } from 'framer-motion'
 import toast from 'react-hot-toast'
 import FingerprintAnimation from '../components/FingerprintAnimation'
@@ -8,13 +8,41 @@ export default function Verify() {
   const [phase, setPhase] = useState('ready')   // ready | scanning | matching | found | notfound
   const [matchedUser, setMatchedUser] = useState(null)
   const [matchScore, setMatchScore] = useState(null)
+  const [bestScore, setBestScore] = useState(null)
   const [errorMsg, setErrorMsg] = useState('')
+  const [debugInfo, setDebugInfo] = useState(null)
+  const [showDebug, setShowDebug] = useState(false)
+  const [countdown, setCountdown] = useState(null)
+
+  useEffect(() => {
+    loadDebugInfo()
+  }, [])
+
+  async function loadDebugInfo() {
+    try {
+      const templates = await window.electron.dbDebugTemplates()
+      setDebugInfo(templates)
+    } catch {}
+  }
+
+  function startCountdown(seconds) {
+    setCountdown(seconds)
+    const interval = setInterval(() => {
+      setCountdown(prev => {
+        if (prev <= 1) { clearInterval(interval); return null }
+        return prev - 1
+      })
+    }, 1000)
+    return interval
+  }
 
   async function startScan() {
     setPhase('scanning')
     setMatchedUser(null)
     setMatchScore(null)
+    setBestScore(null)
     setErrorMsg('')
+    const timer = startCountdown(30)
 
     let captureResult
     try {
@@ -23,12 +51,16 @@ export default function Verify() {
         throw new Error('No fingerprint data received')
       }
     } catch (err) {
+      clearInterval(timer)
+      setCountdown(null)
       setPhase('ready')
       setErrorMsg(err.message || 'Capture failed')
       toast.error('Capture failed: ' + (err.message || 'Unknown'))
       return
     }
 
+    clearInterval(timer)
+    setCountdown(null)
     setPhase('matching')
 
     try {
@@ -39,6 +71,7 @@ export default function Verify() {
         setPhase('found')
         toast.success('Identity verified!')
       } else {
+        setBestScore(result.bestScore ?? 0)
         setPhase('notfound')
         toast.error('No matching record found')
       }
@@ -54,6 +87,7 @@ export default function Verify() {
     setMatchedUser(null)
     setMatchScore(null)
     setErrorMsg('')
+    setCountdown(null)
   }
 
   const fpState =
@@ -112,11 +146,48 @@ export default function Verify() {
           )}
 
           {(phase === 'scanning' || phase === 'matching') && (
-            <div className="text-brand-400 text-xs animate-pulse">
-              {phase === 'scanning' ? 'Reading sensor…' : 'Searching database…'}
+            <div className="flex flex-col items-center gap-1">
+              <div className="text-brand-400 text-xs animate-pulse">
+                {phase === 'scanning' ? 'Reading sensor…' : 'Searching database…'}
+              </div>
+              {phase === 'scanning' && countdown !== null && (
+                <div className="text-white/30 text-xs">{countdown}s remaining</div>
+              )}
             </div>
           )}
         </motion.div>
+
+        {/* Debug panel */}
+        <div className="absolute bottom-4 left-4 right-72 mr-4">
+          <button
+            onClick={() => { setShowDebug(v => !v); loadDebugInfo() }}
+            className="text-xs text-white/20 hover:text-white/50 transition-colors"
+          >
+            {showDebug ? '▲ Hide debug' : '▼ Debug info'}
+          </button>
+          {showDebug && (
+            <motion.div
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              className="mt-2 glass rounded-xl p-4 text-xs font-mono space-y-2 max-h-48 overflow-auto"
+            >
+              {!debugInfo || debugInfo.length === 0 ? (
+                <p className="text-red-400">⚠ No fingerprint templates in database</p>
+              ) : (
+                debugInfo.map(u => (
+                  <div key={u.id} className="border-b border-white/5 pb-2 last:border-0">
+                    <span className="text-white/60">#{u.id} {u.name}</span>
+                    {u.isMock
+                      ? <span className="ml-2 text-yellow-400">⚠ MOCK template — must re-register with real device</span>
+                      : <span className="ml-2 text-green-400">✓ Real template ({u.templateLength} chars)</span>
+                    }
+                  </div>
+                ))
+              )}
+              <p className="text-white/30 pt-1">Full logs in Electron DevTools console (Ctrl+Shift+I)</p>
+            </motion.div>
+          )}
+        </div>
       </div>
 
       {/* Right panel — result */}
@@ -186,6 +257,11 @@ export default function Verify() {
               </div>
               <p className="text-white/70 font-semibold mb-1">No Match Found</p>
               <p className="text-white/30 text-sm">This fingerprint is not registered in the system.</p>
+              {bestScore !== null && (
+                <p className="text-yellow-400/70 text-xs mt-3 font-mono">
+                  Best score: {bestScore} — tell the developer this number
+                </p>
+              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -197,7 +273,7 @@ export default function Verify() {
 function StatusLabel({ phase }) {
   const map = {
     ready: { text: 'Place finger on sensor', color: 'text-white/50' },
-    scanning: { text: 'Hold still…', color: 'text-brand-400' },
+    scanning: { text: 'Hold still… (up to 30 seconds)', color: 'text-brand-400' },
     matching: { text: 'Searching database…', color: 'text-brand-400' },
     found: { text: 'Match found!', color: 'text-green-400' },
     notfound: { text: 'Not recognised', color: 'text-red-400' },

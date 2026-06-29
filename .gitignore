@@ -2,3 +2,6 @@ node_modules/
 dist/
 dist-electron/
 *.db
+# Mantra SDK DLLs (installed on each machine, not committed)
+electron/bridge/*.dll
+electron/bridge/FpBridge.exe

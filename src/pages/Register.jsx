@@ -19,31 +19,27 @@ export default function Register() {
   const [fpTemplate, setFpTemplate] = useState(null)
   const [saving, setSaving] = useState(false)
   const [done, setDone] = useState(false)
+  const [countdown, setCountdown] = useState(null)
 
   const set = (field) => (e) => {
     setForm((f) => ({ ...f, [field]: e.target.value }))
     setErrors((er) => ({ ...er, [field]: '' }))
   }
 
-  // ── Validation ──────────────────────────────────────────────────────────
+  // ── Validation — only fingerprint is mandatory, all other fields optional ──
   function validate() {
     const e = {}
     if (step === 0) {
-      if (!form.name.trim()) e.name = 'Required'
-      if (!form.email.trim() || !/\S+@\S+\.\S+/.test(form.email)) e.email = 'Valid email required'
-      if (!form.phone.trim() || !/^\d{10}$/.test(form.phone)) e.phone = '10-digit number required'
+      if (form.email.trim() && !/\S+@\S+\.\S+/.test(form.email)) e.email = 'Enter a valid email'
+      if (form.phone.trim() && !/^\d{10}$/.test(form.phone)) e.phone = 'Must be 10 digits'
     }
     if (step === 1) {
-      if (!form.account_number.trim()) e.account_number = 'Required'
-      if (!form.bank_name.trim()) e.bank_name = 'Required'
-      if (!form.branch_name.trim()) e.branch_name = 'Required'
-      if (!form.ifsc_code.trim() || !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(form.ifsc_code.toUpperCase())) {
+      if (form.ifsc_code.trim() && !/^[A-Z]{4}0[A-Z0-9]{6}$/.test(form.ifsc_code.toUpperCase())) {
         e.ifsc_code = 'Invalid IFSC (e.g. SBIN0001234)'
       }
     }
     if (step === 2) {
-      if (!form.pin_code.trim() || !/^\d{6}$/.test(form.pin_code)) e.pin_code = '6-digit PIN required'
-      if (!form.address.trim()) e.address = 'Required'
+      if (form.pin_code.trim() && !/^\d{6}$/.test(form.pin_code)) e.pin_code = 'Must be 6 digits'
     }
     setErrors(e)
     return Object.keys(e).length === 0
@@ -57,8 +53,20 @@ export default function Register() {
   async function captureFingerprint() {
     setFpState('scanning')
     setFpTemplate(null)
+
+    // countdown timer
+    let secs = 30
+    setCountdown(secs)
+    const timer = setInterval(() => {
+      secs -= 1
+      setCountdown(secs <= 0 ? null : secs)
+      if (secs <= 0) clearInterval(timer)
+    }, 1000)
+
     try {
       const result = await window.electron.fpCapture()
+      clearInterval(timer)
+      setCountdown(null)
       if (result.success && result.template) {
         setFpTemplate(result.template)
         setFpState('success')
@@ -67,6 +75,8 @@ export default function Register() {
         throw new Error('No template returned')
       }
     } catch (err) {
+      clearInterval(timer)
+      setCountdown(null)
       setFpState('error')
       toast.error('Capture failed: ' + (err.message || 'Unknown error'))
       setTimeout(() => setFpState('idle'), 2000)
@@ -174,6 +184,7 @@ export default function Register() {
                   fpState={fpState}
                   fpTemplate={fpTemplate}
                   onCapture={captureFingerprint}
+                  countdown={countdown}
                 />
               )}
             </motion.div>
@@ -271,10 +282,10 @@ function StepAddress({ form, set, errors }) {
   )
 }
 
-function StepFingerprint({ fpState, fpTemplate, onCapture }) {
+function StepFingerprint({ fpState, fpTemplate, onCapture, countdown }) {
   const statusText = {
     idle: 'Click the button below to scan fingerprint',
-    scanning: 'Place finger on the sensor and hold still…',
+    scanning: 'Place finger on the sensor and hold still… (up to 30 seconds)',
     success: 'Fingerprint captured successfully!',
     error: 'Scan failed — please try again',
   }
@@ -292,9 +303,14 @@ function StepFingerprint({ fpState, fpTemplate, onCapture }) {
       <div className="glass rounded-2xl p-8 flex flex-col items-center gap-6">
         <FingerprintAnimation state={fpState} size={160} />
 
-        <p className={`text-sm font-medium text-center ${statusColor[fpState]}`}>
-          {statusText[fpState]}
-        </p>
+        <div className="text-center">
+          <p className={`text-sm font-medium ${statusColor[fpState]}`}>
+            {statusText[fpState]}
+          </p>
+          {fpState === 'scanning' && countdown !== null && (
+            <p className="text-white/30 text-xs mt-1">{countdown}s remaining</p>
+          )}
+        </div>
 
         <button
           onClick={onCapture}

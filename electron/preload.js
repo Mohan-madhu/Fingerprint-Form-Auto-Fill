@@ -2,7 +2,6 @@ const { contextBridge, ipcRenderer } = require('electron')
 
 contextBridge.exposeInMainWorld('electron', {
   // Fingerprint
-  fpDetect: () => ipcRenderer.invoke('fp:detect'),
   fpCapture: () => ipcRenderer.invoke('fp:capture'),
 
   // Database
@@ -10,6 +9,7 @@ contextBridge.exposeInMainWorld('electron', {
   dbVerify: (template) => ipcRenderer.invoke('db:verify', template),
   dbGetAllUsers: () => ipcRenderer.invoke('db:get-all-users'),
   dbDeleteUser: (id) => ipcRenderer.invoke('db:delete-user', id),
+  dbDebugTemplates: () => ipcRenderer.invoke('db:debug-templates'),
 
   // Window controls
   windowMinimize: () => ipcRenderer.send('window:minimize'),

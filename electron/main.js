@@ -1,6 +1,6 @@
 const { app, BrowserWindow, ipcMain } = require('electron')
 const path = require('path')
-const axios = require('axios')
+const { spawn } = require('child_process')
 
 // ── Database setup (sql.js — pure JS, no native compilation) ────────────────
 let db
@@ -26,16 +26,16 @@ async function initDb() {
   db.run(`
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
-      name TEXT NOT NULL,
-      email TEXT UNIQUE NOT NULL,
-      phone TEXT NOT NULL,
-      account_number TEXT NOT NULL,
-      bank_name TEXT NOT NULL,
-      branch_name TEXT NOT NULL,
-      ifsc_code TEXT NOT NULL,
-      pin_code TEXT NOT NULL,
-      address TEXT NOT NULL,
-      fingerprint_template TEXT,
+      name TEXT,
+      email TEXT,
+      phone TEXT,
+      account_number TEXT,
+      bank_name TEXT,
+      branch_name TEXT,
+      ifsc_code TEXT,
+      pin_code TEXT,
+      address TEXT,
+      fingerprint_template TEXT NOT NULL,
       created_at TEXT DEFAULT (datetime('now','localtime'))
     );
   `)
@@ -49,14 +49,11 @@ function persistDb() {
   fs.writeFileSync(dbPath, Buffer.from(data))
 }
 
-// Helper: run a SELECT and return rows as plain objects
 function dbAll(sql, params = []) {
   const stmt = db.prepare(sql)
   stmt.bind(params)
   const rows = []
-  while (stmt.step()) {
-    rows.push(stmt.getAsObject())
-  }
+  while (stmt.step()) rows.push(stmt.getAsObject())
   stmt.free()
   return rows
 }
@@ -66,99 +63,175 @@ function dbRun(sql, params = []) {
   persistDb()
 }
 
+// ── Fingerprint bridge (FpBridge.exe → MANTRA.MFS100.dll) ──────────────────
+// FpBridge.exe is a compiled C# shim that calls the Mantra SDK directly.
+// No HTTP service or additional installation required.
 
-// ── Fingerprint service (Mantra MFS100 / RD Service HTTP) ──────────────────
-// Supports Mantra MFS100, Startek, and compatible devices that expose
-// a local HTTP service. Falls back to simulation mode for development.
+const BRIDGE_DIR = app.isPackaged
+  ? path.join(process.resourcesPath, 'app.asar.unpacked', 'electron', 'bridge')
+  : path.join(__dirname, 'bridge')
+const BRIDGE_EXE = path.join(BRIDGE_DIR, 'FpBridge.exe')
 
-const FP_PORTS = [11100, 11101, 8000, 8080]
-const FP_TIMEOUT = 12000
+const FP_SCAN_TIMEOUT_MS = 30000   // 30 s — user has this long to place finger
 
-async function detectDevice() {
-  for (const port of FP_PORTS) {
-    try {
-      const res = await axios.get(`http://localhost:${port}/mfs100/info`, {
-        timeout: 1500,
-      })
-      if (res.data) return { port, mode: 'mantra' }
-    } catch {}
-    try {
-      const res = await axios.get(`http://localhost:${port}/rd/info`, {
-        timeout: 1500,
-      })
-      if (res.data) return { port, mode: 'rd' }
-    } catch {}
-  }
-  return { port: null, mode: 'simulation' }
+function runBridge(args, killAfterMs = 35000) {
+  return new Promise((resolve, reject) => {
+    const proc = spawn(BRIDGE_EXE, args, {
+      cwd: BRIDGE_DIR,           // DLLs must be in same dir as exe
+      timeout: killAfterMs,
+    })
+
+    let stdout = ''
+    let stderr = ''
+
+    proc.stdout.on('data', (d) => { stdout += d.toString() })
+    proc.stderr.on('data', (d) => { stderr += d.toString() })
+
+    proc.on('close', (code) => {
+      // The Mantra SDK uses \r (carriage return, no newline) for its quality
+      // poll messages, so splitting by \n alone gives one giant line.
+      // Split by both \r and \n, then search every token for our result.
+      const tokens = stdout.split(/[\r\n]+/).map(l => l.trim()).filter(Boolean)
+
+      const result = tokens.find(l =>
+        l.startsWith('SUCCESS:') || l.startsWith('SCORE:') ||
+        l.startsWith('INIT_ERROR:') || l.startsWith('CAPTURE_ERROR:') || l.startsWith('MATCH_ERROR:')
+      )
+
+      // Also try extracting SUCCESS:/SCORE: substring in case it is mid-token
+      const inlineMatch = !result && stdout.match(/(SUCCESS:\d+:[A-Za-z0-9+/=]+|SCORE:\d+)/)
+      const final = result || (inlineMatch && inlineMatch[1])
+
+      if (final && (final.startsWith('SUCCESS:') || final.startsWith('SCORE:'))) {
+        resolve(final)
+      } else {
+        const errMsg = result || stderr.trim() || `FpBridge exited with code ${code} (no result line found)`
+        reject(new Error(errMsg))
+      }
+    })
+
+    proc.on('error', (err) => {
+      reject(new Error('Could not launch FpBridge.exe: ' + err.message))
+    })
+  })
 }
 
-async function captureFingerprint(device) {
-  if (device.mode === 'simulation') {
-    await new Promise((r) => setTimeout(r, 2000))
-    const mockTemplate = Buffer.from(
-      `MOCK_FP_${Date.now()}_${Math.random().toString(36).slice(2)}`
-    ).toString('base64')
-    return { success: true, template: mockTemplate, quality: 75 }
+async function fpCapture() {
+  // stdout format: SUCCESS:<quality>:<iso_template_base64>
+  const output = await runBridge(['capture', String(FP_SCAN_TIMEOUT_MS)], FP_SCAN_TIMEOUT_MS + 5000)
+  const parts = output.split(':')
+  if (parts[0] !== 'SUCCESS' || parts.length < 3) {
+    throw new Error('Unexpected bridge output: ' + output)
   }
-
-  if (device.mode === 'mantra') {
-    const res = await axios.post(
-      `http://localhost:${device.port}/mfs100/capture`,
-      { timeout: FP_TIMEOUT, quality: 60 },
-      { timeout: FP_TIMEOUT + 2000 }
-    )
-    const data = res.data
-    if (data.ErrorCode !== '0' && data.ErrorCode !== 0) {
-      throw new Error(data.ErrorDescription || 'Capture failed')
-    }
-    return {
-      success: true,
-      template: data.IsoTemplate || data.AnsiTemplate,
-      quality: data.Quality || 70,
-    }
-  }
-
-  throw new Error('Unsupported device mode')
+  const quality = parseInt(parts[1])
+  const template = parts.slice(2).join(':')   // re-join in case base64 has colons
+  return { success: true, template, quality }
 }
 
-async function matchTemplates(device, template1, template2) {
-  if (device.mode === 'simulation') {
-    // In simulation: templates match if they share the same MOCK prefix timestamp
-    const t1Base = Buffer.from(template1, 'base64').toString()
-    const t2Base = Buffer.from(template2, 'base64').toString()
-    const match = t1Base === t2Base
-    return { matched: match, score: match ? 100 : 10 }
+// MATCH_THRESHOLD — Mantra iengine_ansi_iso scores vary by SDK version.
+// Start low (40) so we can see real scores in logs, then tune upward.
+const MATCH_THRESHOLD = 40
+
+function sanitizeBase64(str) {
+  // Strip anything that isn't a valid base64 character
+  return (str || '').replace(/[^A-Za-z0-9+/=]/g, '')
+}
+
+async function fpMatch(template1, template2) {
+  const t1 = sanitizeBase64(template1)
+  const t2 = sanitizeBase64(template2)
+
+  if (!t1 || !t2) throw new Error('Empty template passed to match')
+
+  // Pass templates via stdin (one per line) — avoids Windows CLI arg mangling
+  return new Promise((resolve, reject) => {
+    const proc = spawn(BRIDGE_EXE, ['match'], {
+      cwd: BRIDGE_DIR,
+      timeout: 10000,
+    })
+
+    let stdout = ''
+    let stderr = ''
+    proc.stdout.on('data', d => { stdout += d.toString() })
+    proc.stderr.on('data', d => { stderr += d.toString() })
+
+    proc.on('close', () => {
+      const line = stdout.split(/[\r\n]+/).map(l => l.trim()).find(l => l.startsWith('SCORE:'))
+      if (line) {
+        const score = parseInt(line.split(':')[1])
+        resolve({ matched: score >= MATCH_THRESHOLD, score })
+      } else {
+        reject(new Error(stderr.trim() || 'No SCORE line: ' + stdout.slice(0, 100)))
+      }
+    })
+
+    proc.on('error', err => reject(new Error('FpBridge match error: ' + err.message)))
+
+    // Write both templates to stdin then close
+    proc.stdin.write(t1 + '\n')
+    proc.stdin.write(t2 + '\n')
+    proc.stdin.end()
+  })
+}
+
+async function fpIdentify(probeTemplate, galleryTemplates) {
+  const probe = sanitizeBase64(probeTemplate)
+  const galleries = galleryTemplates.map(sanitizeBase64)
+
+  if (!probe) throw new Error('Empty probe template passed to identify')
+  if (galleries.length === 0 || galleries.some((template) => !template)) {
+    throw new Error('Invalid gallery templates passed to identify')
   }
 
-  if (device.mode === 'mantra') {
-    const res = await axios.post(
-      `http://localhost:${device.port}/mfs100/match`,
-      { Template1: template1, Template2: template2 },
-      { timeout: 5000 }
-    )
-    const data = res.data
-    const score = parseInt(data.MatchingScore || data.score || 0)
-    return { matched: score >= 60, score }
-  }
+  return new Promise((resolve, reject) => {
+    const proc = spawn(BRIDGE_EXE, ['identify'], {
+      cwd: BRIDGE_DIR,
+      timeout: Math.max(15000, galleries.length * 50 + 5000),
+    })
 
-  throw new Error('Unsupported device mode')
+    let stdout = ''
+    let stderr = ''
+    proc.stdout.on('data', d => { stdout += d.toString() })
+    proc.stderr.on('data', d => { stderr += d.toString() })
+
+    proc.on('close', (code) => {
+      const line = stdout.split(/[\r\n]+/).map(l => l.trim()).find(l => l.startsWith('BEST:'))
+      if (!line) {
+        reject(new Error(stderr.trim() || `Identify bridge exited with code ${code}`))
+        return
+      }
+
+      const [, indexText, scoreText, comparedText] = line.split(':')
+      const index = Number.parseInt(indexText, 10)
+      const score = Number.parseInt(scoreText, 10)
+      const compared = Number.parseInt(comparedText, 10)
+      if (!Number.isInteger(index) || index < 0 || index >= galleries.length || !Number.isFinite(score)) {
+        reject(new Error('Invalid identify result: ' + line))
+        return
+      }
+
+      resolve({ index, score, compared })
+    })
+
+    proc.on('error', err => reject(new Error('FpBridge identify error: ' + err.message)))
+    proc.stdin.end([probe, ...galleries].join('\n') + '\n')
+  })
 }
 
 // ── IPC Handlers ────────────────────────────────────────────────────────────
-let currentDevice = null
-
-ipcMain.handle('fp:detect', async () => {
-  currentDevice = await detectDevice()
-  return currentDevice
-})
 
 ipcMain.handle('fp:capture', async () => {
-  if (!currentDevice) currentDevice = await detectDevice()
-  return await captureFingerprint(currentDevice)
+  console.log('[FP] Starting capture...')
+  const result = await fpCapture()
+  console.log(`[FP] Capture done — quality: ${result.quality}, template length: ${result.template?.length}`)
+  console.log(`[FP] Template preview: ${result.template?.slice(0, 40)}...`)
+  return result
 })
 
 ipcMain.handle('db:register', async (_e, userData) => {
   const { template, ...user } = userData
+  const cleanTemplate = sanitizeBase64(template)
+  if (!cleanTemplate) throw new Error('No valid fingerprint template to save')
   dbRun(
     `INSERT INTO users (name, email, phone, account_number, bank_name,
        branch_name, ifsc_code, pin_code, address, fingerprint_template)
@@ -166,7 +239,7 @@ ipcMain.handle('db:register', async (_e, userData) => {
     [
       user.name, user.email, user.phone, user.account_number,
       user.bank_name, user.branch_name, user.ifsc_code,
-      user.pin_code, user.address, template,
+      user.pin_code, user.address, cleanTemplate,
     ]
   )
   const rows = dbAll('SELECT last_insert_rowid() AS id')
@@ -174,30 +247,48 @@ ipcMain.handle('db:register', async (_e, userData) => {
 })
 
 ipcMain.handle('db:verify', async (_e, capturedTemplate) => {
-  if (!currentDevice) currentDevice = await detectDevice()
-
   const users = dbAll('SELECT * FROM users WHERE fingerprint_template IS NOT NULL')
+  console.log(`[VERIFY] Comparing against ${users.length} stored fingerprint(s)`)
+
   if (users.length === 0) return { matched: false, user: null }
 
-  let bestMatch = null
-  let bestScore = 0
+  const candidates = users
+    .map((user) => ({ user, template: sanitizeBase64(user.fingerprint_template) }))
+    .filter((candidate) => candidate.template)
 
-  for (const user of users) {
-    try {
-      const result = await matchTemplates(currentDevice, capturedTemplate, user.fingerprint_template)
-      if (result.matched && result.score > bestScore) {
-        bestScore = result.score
-        bestMatch = user
-      }
-    } catch {}
+  if (candidates.length === 0) throw new Error('No valid fingerprint templates are stored')
+
+  const startedAt = Date.now()
+  const result = await fpIdentify(capturedTemplate, candidates.map((candidate) => candidate.template))
+  const elapsedMs = Date.now() - startedAt
+  const bestUser = candidates[result.index].user
+  const matched = result.score >= MATCH_THRESHOLD
+
+  console.log(`[VERIFY] Batch compared ${result.compared}/${candidates.length} fingerprint(s) in ${elapsedMs} ms`)
+  console.log(`[VERIFY] Best user "${bestUser.name}" — score: ${result.score}, threshold: ${MATCH_THRESHOLD}, matched: ${matched}`)
+
+  if (matched) {
+    const { fingerprint_template, ...safeUser } = bestUser
+    return { matched: true, user: safeUser, score: result.score, elapsedMs }
   }
 
-  if (bestMatch) {
-    const { fingerprint_template, ...safeUser } = bestMatch
-    return { matched: true, user: safeUser, score: bestScore }
-  }
+  return { matched: false, user: null, bestScore: result.score, elapsedMs }
+})
 
-  return { matched: false, user: null }
+// Debug: show raw template info for all stored users
+ipcMain.handle('db:debug-templates', async () => {
+  const users = dbAll('SELECT id, name, fingerprint_template FROM users')
+  return users.map((u) => {
+    const t = u.fingerprint_template || ''
+    const isMock = Buffer.from(t, 'base64').toString().startsWith('MOCK')
+    return {
+      id: u.id,
+      name: u.name,
+      templateLength: t.length,
+      isMock,
+      preview: t.slice(0, 50),
+    }
+  })
 })
 
 ipcMain.handle('db:get-all-users', async () => {
@@ -226,6 +317,8 @@ function createWindow() {
     },
   })
 
+  win.maximize()
+
   const isDev = !app.isPackaged
   if (isDev) {
     win.loadURL('http://localhost:5173')
@@ -233,7 +326,6 @@ function createWindow() {
     win.loadFile(path.join(__dirname, '../dist/index.html'))
   }
 
-  // Custom title bar IPC
   ipcMain.on('window:minimize', () => win.minimize())
   ipcMain.on('window:maximize', () => (win.isMaximized() ? win.unmaximize() : win.maximize()))
   ipcMain.on('window:close', () => win.close())
